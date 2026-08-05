@@ -1,0 +1,460 @@
+// Mobile Controller - Phase 1 / Phase 2 client
+//
+// One screen:
+//  - enter your laptop's Tailscale IP
+//  - list files in the project
+//  - tap a file to view it
+//  - type a prompt, send it, see the AI response
+//
+// No design polish yet. This exists to prove the pipe works end to end.
+
+import 'dart:convert';
+import 'package:flutter/material.dart';
+import 'package:http/http.dart' as http;
+import 'package:web_socket_channel/web_socket_channel.dart';
+
+void main() {
+  runApp(const MobileControllerApp());
+}
+
+class MobileControllerApp extends StatelessWidget {
+  const MobileControllerApp({super.key});
+
+  @override
+  Widget build(BuildContext context) {
+    return MaterialApp(
+      title: 'Mobile Controller',
+      theme: ThemeData(useMaterial3: true, colorSchemeSeed: Colors.indigo),
+      home: const HomeScreen(),
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Tree node model
+// ---------------------------------------------------------------------------
+class FileNode {
+  final String name;
+  final String type; // "dir" or "file"
+  final String? path; // only for files
+  final List<FileNode> children;
+  bool expanded;
+
+  FileNode({
+    required this.name,
+    required this.type,
+    this.path,
+    this.children = const [],
+    this.expanded = false,
+  });
+
+  factory FileNode.fromJson(Map<String, dynamic> json) {
+    return FileNode(
+      name: json['name'] as String,
+      type: json['type'] as String,
+      path: json['path'] as String?,
+      children: json['children'] != null
+          ? (json['children'] as List)
+              .map((c) => FileNode.fromJson(c as Map<String, dynamic>))
+              .toList()
+          : [],
+      expanded: false,
+    );
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Home screen
+// ---------------------------------------------------------------------------
+class HomeScreen extends StatefulWidget {
+  const HomeScreen({super.key});
+
+  @override
+  State<HomeScreen> createState() => _HomeScreenState();
+}
+
+class _HomeScreenState extends State<HomeScreen> {
+  final _serverController = TextEditingController(text: 'http://100.x.x.x:8000');
+  final _tokenController = TextEditingController();
+  final _promptController = TextEditingController();
+
+  FileNode? _tree;
+  String? _selectedFile;
+  String _fileContent = '';
+  String _aiResponse = '';
+  String _diffText = '';
+  String _newContent = '';
+  bool _loading = false;
+  String? _error;
+
+  String get _baseUrl => _serverController.text.trim();
+
+  Future<void> _fetchFiles() async {
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final res = await http.get(
+        Uri.parse('$_baseUrl/files'),
+        headers: {'X-API-Token': _tokenController.text.trim()},
+      );
+      if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      setState(() {
+        _tree = FileNode.fromJson(data['tree'] as Map<String, dynamic>);
+        _tree!.expanded = true; // expand root by default
+      });
+    } catch (e) {
+      setState(() => _error = 'Could not reach server: $e');
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _openFile(String path) async {
+    setState(() {
+      _loading = true;
+      _error = null;
+      _selectedFile = path;
+      _aiResponse = '';
+      _diffText = '';
+      _newContent = '';
+    });
+    try {
+      final res = await http.get(
+        Uri.parse('$_baseUrl/file?path=$path'),
+        headers: {'X-API-Token': _tokenController.text.trim()},
+      );
+      if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      final data = jsonDecode(res.body) as Map<String, dynamic>;
+      setState(() => _fileContent = data['content'] as String);
+    } catch (e) {
+      setState(() => _error = 'Could not open file: $e');
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _sendPrompt() async {
+    if (_selectedFile == null || _promptController.text.trim().isEmpty) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+
+    try {
+      final wsUrlStr = '${_baseUrl.replaceFirst('http', 'ws')}/ws/prompt?token=${_tokenController.text.trim()}';
+      final channel = WebSocketChannel.connect(Uri.parse(wsUrlStr));
+
+      channel.sink.add(jsonEncode({
+        'path': _selectedFile,
+        'prompt': _promptController.text.trim(),
+      }));
+
+      channel.stream.listen(
+        (message) {
+          final data = jsonDecode(message) as Map<String, dynamic>;
+
+          if (data.containsKey('error')) {
+            setState(() {
+              _error = data['error'] as String;
+              _loading = false;
+            });
+            channel.sink.close();
+          } else if (data['status'] == 'processing') {
+            // Keep loading
+          } else {
+            // Done
+            setState(() {
+              _aiResponse = data['ai_response'] as String;
+              _diffText = (data['diff'] as String?) ?? '';
+              _newContent = (data['new_content'] as String?) ?? '';
+              _loading = false;
+            });
+            channel.sink.close();
+          }
+        },
+        onError: (e) {
+          setState(() {
+            _error = 'WebSocket error: $e';
+            _loading = false;
+          });
+        },
+        onDone: () {
+          if (_loading) {
+            setState(() {
+              _loading = false;
+            });
+          }
+        },
+      );
+    } catch (e) {
+      setState(() {
+        _error = 'WebSocket connection failed: $e';
+        _loading = false;
+      });
+    }
+  }
+
+  Future<void> _acceptChanges() async {
+    if (_selectedFile == null || _newContent.isEmpty) return;
+    setState(() {
+      _loading = true;
+      _error = null;
+    });
+    try {
+      final res = await http.post(
+        Uri.parse('$_baseUrl/write'),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Token': _tokenController.text.trim(),
+        },
+        body: jsonEncode({
+          'path': _selectedFile,
+          'new_content': _newContent,
+        }),
+      );
+      if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      
+      // Clear AI section and refresh file
+      _promptController.clear();
+      await _openFile(_selectedFile!);
+    } catch (e) {
+      setState(() => _error = 'Accept failed: $e');
+    } finally {
+      setState(() => _loading = false);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Build the expandable tree recursively
+  // -------------------------------------------------------------------------
+  List<Widget> _buildTreeWidgets(FileNode node, int depth) {
+    final widgets = <Widget>[];
+
+    if (node.type == 'dir') {
+      // Don't show root node itself, just its children
+      if (depth > 0) {
+        widgets.add(
+          InkWell(
+            onTap: () {
+              setState(() => node.expanded = !node.expanded);
+            },
+            child: Padding(
+              padding: EdgeInsets.only(left: depth * 16.0, top: 4, bottom: 4),
+              child: Row(
+                children: [
+                  Icon(
+                    node.expanded ? Icons.folder_open : Icons.folder,
+                    size: 20,
+                    color: Colors.amber.shade700,
+                  ),
+                  const SizedBox(width: 6),
+                  Expanded(
+                    child: Text(
+                      node.name,
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 14),
+                    ),
+                  ),
+                  Icon(
+                    node.expanded ? Icons.expand_less : Icons.expand_more,
+                    size: 18,
+                    color: Colors.grey,
+                  ),
+                ],
+              ),
+            ),
+          ),
+        );
+      }
+
+      // Show children if expanded (or if root)
+      if (node.expanded || depth == 0) {
+        for (final child in node.children) {
+          widgets.addAll(_buildTreeWidgets(child, depth > 0 ? depth + 1 : 1));
+        }
+      }
+    } else {
+      // File item
+      final isSelected = node.path == _selectedFile;
+      widgets.add(
+        InkWell(
+          onTap: () => _openFile(node.path!),
+          child: Container(
+            color: isSelected ? Colors.indigo.withOpacity(0.1) : null,
+            padding: EdgeInsets.only(left: depth * 16.0, top: 4, bottom: 4),
+            child: Row(
+              children: [
+                Icon(
+                  Icons.description_outlined,
+                  size: 18,
+                  color: isSelected ? Colors.indigo : Colors.grey.shade600,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Text(
+                    node.name,
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: isSelected ? Colors.indigo : null,
+                      fontWeight: isSelected ? FontWeight.w600 : FontWeight.normal,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      );
+    }
+
+    return widgets;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(title: const Text('Mobile Controller')),
+      resizeToAvoidBottomInset: true,
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // Server URL input
+            TextField(
+              controller: _serverController,
+              decoration: const InputDecoration(
+                labelText: 'Laptop server URL (Tailscale IP)',
+                hintText: 'http://100.x.x.x:8000',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: _tokenController,
+              obscureText: true,
+              decoration: const InputDecoration(
+                labelText: 'API Token',
+                hintText: 'Enter MC_API_TOKEN from .env',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            ElevatedButton(
+              onPressed: _loading ? null : _fetchFiles,
+              child: const Text('Connect & list files'),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(_error!, style: const TextStyle(color: Colors.red)),
+            ],
+            if (_loading) ...[
+              const SizedBox(height: 8),
+              const LinearProgressIndicator(),
+            ],
+
+            // File tree
+            const SizedBox(height: 12),
+            if (_tree != null) ...[
+              const Text('Project Files',
+                  style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
+              const SizedBox(height: 4),
+              Container(
+                constraints: const BoxConstraints(maxHeight: 250),
+                decoration: BoxDecoration(
+                  border: Border.all(color: Colors.grey.shade300),
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.symmetric(vertical: 4),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: _buildTreeWidgets(_tree!, 0),
+                  ),
+                ),
+              ),
+            ],
+
+            // File content viewer
+            if (_selectedFile != null) ...[
+              const SizedBox(height: 8),
+              Text('📄 $_selectedFile',
+                  style: const TextStyle(
+                      fontWeight: FontWeight.w600, fontSize: 13, color: Colors.indigo)),
+            ],
+            const Divider(),
+            SizedBox(
+              height: 200,
+              child: SingleChildScrollView(
+                child: Text(
+                  _fileContent.isEmpty ? '(no file open)' : _fileContent,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 12),
+                ),
+              ),
+            ),
+
+            // Prompt section
+            const Divider(),
+            TextField(
+              controller: _promptController,
+              decoration: const InputDecoration(
+                labelText: 'Prompt',
+                hintText: 'e.g. Fix the login bug',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 8),
+            ElevatedButton(
+              onPressed: _loading ? null : _sendPrompt,
+              child: const Text('Send prompt'),
+            ),
+            if (_aiResponse.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(8),
+                color: Colors.indigo.withOpacity(0.08),
+                child: Text(_aiResponse),
+              ),
+            ],
+            if (_diffText.isNotEmpty) ...[
+              const SizedBox(height: 8),
+              Container(
+                padding: const EdgeInsets.all(8),
+                color: Colors.grey.shade100,
+                width: double.infinity,
+                child: Text(
+                  _diffText,
+                  style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
+                ),
+              ),
+              const SizedBox(height: 8),
+              Row(
+                mainAxisAlignment: MainAxisAlignment.end,
+                children: [
+                  TextButton(
+                    onPressed: () {
+                      setState(() {
+                        _aiResponse = '';
+                        _diffText = '';
+                        _newContent = '';
+                      });
+                    },
+                    child: const Text('Reject', style: TextStyle(color: Colors.red)),
+                  ),
+                  const SizedBox(width: 8),
+                  ElevatedButton(
+                    onPressed: _loading ? null : _acceptChanges,
+                    style: ElevatedButton.styleFrom(backgroundColor: Colors.green, foregroundColor: Colors.white),
+                    child: const Text('Accept'),
+                  ),
+                ],
+              ),
+            ],
+          ],
+        ),
+      ),
+    );
+  }
+}

@@ -546,8 +546,9 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ],
-          ),
+          ],
         ),
+      ),
             // Terminal Tab
             TerminalScreen(
               serverUrl: _serverController.text,

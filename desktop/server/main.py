@@ -22,6 +22,12 @@ load_dotenv()  # loads .env file from current directory
 
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
+from typing import Dict, Any, Optional
+
+# Phase 6 imports
+from ai_providers import generate, list_all_models, commit_changes, revert_all_changes
+from terminal_ws import terminal_websocket
+
 from pydantic import BaseModel
 
 app = FastAPI(title="Mobile Controller - Desktop Server")
@@ -99,6 +105,45 @@ def safe_path(user_path: str) -> pathlib.Path:
         raise HTTPException(status_code=400, detail="Path is outside project root")
     return candidate
 
+@app.get("/models")
+async def get_models(token: str = Depends(verify_token)):
+    include_gemini = bool(os.getenv("GEMINI_API_KEY"))
+    models = await list_all_models(include_gemini)
+    return {"models": models}
+
+@app.post("/prompt")
+async def process_prompt(req: PromptRequest, token: str = Depends(verify_token)):
+    if not req.path or not req.prompt:
+        raise HTTPException(status_code=400, detail="path and prompt required")
+    
+    full_path = safe_path(req.path)
+    
+    # We now expect provider and model to be passed from the client
+    # Default to gemini if not provided for backward compatibility
+    provider = req.provider if hasattr(req, 'provider') and req.provider else "gemini"
+    model = req.model if hasattr(req, 'model') and req.model else "gemini-1.5-pro"
+    
+    result = await generate(provider, model, req.prompt, PROJECT_ROOT, full_path)
+    
+    if "explanation" not in result:
+        raise HTTPException(status_code=500, detail="AI provider failed to return expected format")
+        
+    return result
+
+@app.post("/commit")
+async def commit_endpoint(token: str = Depends(verify_token)):
+    await commit_changes(PROJECT_ROOT)
+    return {"status": "success"}
+
+@app.post("/revert")
+async def revert_endpoint(token: str = Depends(verify_token)):
+    await revert_all_changes(PROJECT_ROOT)
+    return {"status": "success"}
+
+@app.websocket("/ws/terminal")
+async def terminal_ws_endpoint(websocket: WebSocket, token: str):
+    await terminal_websocket(websocket, token, API_TOKEN)
+
 
 @app.get("/health")
 def health(token: str = Depends(verify_token)):
@@ -137,8 +182,10 @@ def read_file(path: str = Query(..., description="Path relative to project root"
 # Phase 2: Prompt -> AI response
 # ---------------------------------------------------------------------------
 class PromptRequest(BaseModel):
-    path: str        # file the prompt is about
-    prompt: str      # what the user typed on their phone
+    path: str
+    prompt: str
+    provider: Optional[str] = None
+    model: Optional[str] = None
 
 
 class PromptResponse(BaseModel):

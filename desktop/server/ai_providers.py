@@ -1,0 +1,83 @@
+import os
+import json
+import subprocess
+import asyncio
+from pathlib import Path
+from typing import Dict, Any
+
+async def list_all_models(include_gemini: bool) -> list:
+    models = []
+    # Agy model
+    models.append({"provider": "agy", "name": "agy"})
+    
+    # Gemini
+    if include_gemini:
+        models.append({"provider": "gemini", "name": "gemini-1.5-pro"})
+        
+    return models
+
+async def generate(provider: str, model: str, prompt: str, project_root: str, file_path: str = None) -> Dict[str, str]:
+    if provider == "agy":
+        try:
+            import shutil
+            agy_cmd = shutil.which("agy")
+            if not agy_cmd:
+                # Fallback for Windows if not in PATH
+                agy_cmd = os.path.join(os.environ.get("LOCALAPPDATA", ""), "agy", "bin", "agy.exe")
+                if not os.path.exists(agy_cmd):
+                    agy_cmd = "agy" # Will fail and be caught below
+
+            # agy modifies files on disk. 
+            res = await asyncio.to_thread(
+                subprocess.run,
+                [agy_cmd, "-p", prompt, "--output-format", "json"],
+                cwd=project_root,
+                capture_output=True,
+                text=True
+            )
+            
+            if res.returncode != 0:
+                return {"explanation": f"agy error:\n{res.stderr or res.stdout}", "diff": ""}
+                
+            # Grab the diff of what agy did
+            diff_res = await asyncio.to_thread(
+                subprocess.run,
+                ["git", "diff"],
+                cwd=project_root,
+                capture_output=True,
+                text=True
+            )
+            
+            return {"explanation": "agy completed modifications. Review the diff below.", "diff": diff_res.stdout, "new_content": ""}
+        except Exception as e:
+            return {"explanation": f"Failed to run agy: {str(e)}", "diff": ""}
+            
+    elif provider == "gemini":
+        # Placeholder for Gemini logic if needed in this file, or handle it via main.py as before
+        return {"explanation": "Gemini integration via ai_providers is a stub.", "diff": ""}
+        
+    return {"explanation": f"Unknown provider {provider}", "diff": ""}
+
+async def commit_changes(project_root: str, message: str = "Applied AI changes"):
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "add", "-A"],
+        cwd=project_root
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "commit", "-m", message],
+        cwd=project_root
+    )
+
+async def revert_all_changes(project_root: str):
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "checkout", "--", "."],
+        cwd=project_root
+    )
+    await asyncio.to_thread(
+        subprocess.run,
+        ["git", "clean", "-fd"],
+        cwd=project_root
+    )

@@ -12,6 +12,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'terminal_screen.dart';
 
 void main() {
   runApp(const MobileControllerApp());
@@ -87,6 +88,10 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _loading = false;
   String? _error;
 
+  String _provider = 'gemini';
+  String _model = '';
+  List<dynamic> _models = [];
+
   String get _baseUrl => _serverController.text.trim();
 
   Future<void> _fetchFiles() async {
@@ -105,10 +110,32 @@ class _HomeScreenState extends State<HomeScreen> {
         _tree = FileNode.fromJson(data['tree'] as Map<String, dynamic>);
         _tree!.expanded = true; // expand root by default
       });
+      await _fetchModels();
     } catch (e) {
       setState(() => _error = 'Could not reach server: $e');
     } finally {
       setState(() => _loading = false);
+    }
+  }
+
+  Future<void> _fetchModels() async {
+    try {
+      final res = await http.get(
+        Uri.parse('$_baseUrl/models'),
+        headers: {'X-API-Token': _tokenController.text.trim()},
+      );
+      if (res.statusCode == 200) {
+        final data = jsonDecode(res.body);
+        setState(() {
+          _models = data['models'];
+          if (_models.isNotEmpty) {
+            _provider = _models.first['provider'];
+            _model = _models.first['name'];
+          }
+        });
+      }
+    } catch (e) {
+      // ignore
     }
   }
 
@@ -150,6 +177,8 @@ class _HomeScreenState extends State<HomeScreen> {
       channel.sink.add(jsonEncode({
         'path': _selectedFile,
         'prompt': _promptController.text.trim(),
+        'provider': _provider,
+        'model': _model,
       }));
 
       channel.stream.listen(
@@ -198,24 +227,33 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Future<void> _acceptChanges() async {
-    if (_selectedFile == null || _newContent.isEmpty) return;
+    if (_selectedFile == null) return;
+    if (_provider != 'agy' && _newContent.isEmpty) return;
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      final res = await http.post(
-        Uri.parse('$_baseUrl/write'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-API-Token': _tokenController.text.trim(),
-        },
-        body: jsonEncode({
-          'path': _selectedFile,
-          'new_content': _newContent,
-        }),
-      );
-      if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      if (_provider == 'agy') {
+        final res = await http.post(
+          Uri.parse('$_baseUrl/commit'),
+          headers: {'X-API-Token': _tokenController.text.trim()},
+        );
+        if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      } else {
+        final res = await http.post(
+          Uri.parse('$_baseUrl/write'),
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Token': _tokenController.text.trim(),
+          },
+          body: jsonEncode({
+            'path': _selectedFile,
+            'new_content': _newContent,
+          }),
+        );
+        if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      }
       
       // Clear AI section and refresh file
       _promptController.clear();
@@ -225,6 +263,34 @@ class _HomeScreenState extends State<HomeScreen> {
     } finally {
       setState(() => _loading = false);
     }
+  }
+
+  Future<void> _rejectChanges() async {
+    if (_provider == 'agy') {
+      setState(() {
+        _loading = true;
+        _error = null;
+      });
+      try {
+        final res = await http.post(
+          Uri.parse('$_baseUrl/revert'),
+          headers: {'X-API-Token': _tokenController.text.trim()},
+        );
+        if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+        if (_selectedFile != null) {
+          await _openFile(_selectedFile!);
+        }
+      } catch (e) {
+        setState(() => _error = 'Revert failed: $e');
+      } finally {
+        setState(() => _loading = false);
+      }
+    }
+    setState(() {
+      _aiResponse = '';
+      _diffText = '';
+      _newContent = '';
+    });
   }
 
   // -------------------------------------------------------------------------
@@ -314,14 +380,26 @@ class _HomeScreenState extends State<HomeScreen> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(title: const Text('Mobile Controller')),
-      resizeToAvoidBottomInset: true,
-      body: SingleChildScrollView(
-        padding: const EdgeInsets.all(12),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
+    return DefaultTabController(
+      length: 2,
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text('Mobile Controller'),
+          bottom: const TabBar(
+            tabs: [
+              Tab(text: 'Files'),
+              Tab(text: 'Terminal'),
+            ],
+          ),
+        ),
+        resizeToAvoidBottomInset: true,
+        body: TabBarView(
           children: [
+            SingleChildScrollView(
+              padding: const EdgeInsets.all(12),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
             // Server URL input
             TextField(
               controller: _serverController,
@@ -397,6 +475,28 @@ class _HomeScreenState extends State<HomeScreen> {
 
             // Prompt section
             const Divider(),
+            if (_models.isNotEmpty) ...[
+              DropdownButton<String>(
+                value: '$_provider:$_model',
+                isExpanded: true,
+                items: _models.map((m) {
+                  return DropdownMenuItem<String>(
+                    value: '${m['provider']}:${m['name']}',
+                    child: Text('${m['provider']} - ${m['name']}'),
+                  );
+                }).toList(),
+                onChanged: (val) {
+                  if (val != null) {
+                    final parts = val.split(':');
+                    setState(() {
+                      _provider = parts[0];
+                      _model = parts[1];
+                    });
+                  }
+                },
+              ),
+              const SizedBox(height: 8),
+            ],
             TextField(
               controller: _promptController,
               decoration: const InputDecoration(
@@ -434,13 +534,7 @@ class _HomeScreenState extends State<HomeScreen> {
                 mainAxisAlignment: MainAxisAlignment.end,
                 children: [
                   TextButton(
-                    onPressed: () {
-                      setState(() {
-                        _aiResponse = '';
-                        _diffText = '';
-                        _newContent = '';
-                      });
-                    },
+                    onPressed: _loading ? null : _rejectChanges,
                     child: const Text('Reject', style: TextStyle(color: Colors.red)),
                   ),
                   const SizedBox(width: 8),
@@ -452,6 +546,14 @@ class _HomeScreenState extends State<HomeScreen> {
                 ],
               ),
             ],
+          ),
+        ),
+            // Terminal Tab
+            TerminalScreen(
+              serverUrl: _serverController.text,
+              token: _tokenController.text,
+              projectRoot: '.',
+            ),
           ],
         ),
       ),

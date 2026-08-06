@@ -72,6 +72,7 @@ class WriteRequest(BaseModel):
     path: str
     new_content: str
 
+# AI was here
 @app.get("/health")
 def health(token: str = Depends(verify_token)):
     return {"status": "ok", "project_root": str(PROJECT_ROOT)}

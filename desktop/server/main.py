@@ -106,20 +106,47 @@ async def get_models(token: str = Depends(verify_token)):
     models = await list_all_models(include_gemini)
     return {"models": models}
 
-@app.post("/prompt")
-async def process_prompt(req: PromptRequest, token: str = Depends(verify_token)):
-    if not req.path or not req.prompt:
-        raise HTTPException(status_code=400, detail="path and prompt required")
+@app.websocket("/ws/prompt")
+async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
+    if token != API_TOKEN:
+        await websocket.close(code=1008, reason="Invalid API Token")
+        return
     
-    full_path = safe_path(req.path)
-    provider = req.provider if req.provider else "gemini"
-    model = req.model if req.model else "gemini-1.5-pro"
-    
-    result = await generate(provider, model, req.prompt, str(PROJECT_ROOT), str(full_path))
-    if "explanation" not in result:
-        raise HTTPException(status_code=500, detail="AI provider failed to return expected format")
+    await websocket.accept()
+    try:
+        data = await websocket.receive_json()
+        path = data.get("path")
+        prompt_text = data.get("prompt")
+        provider = data.get("provider", "gemini")
+        model = data.get("model", "gemini-1.5-pro")
         
-    return result
+        if not path or not prompt_text:
+            await websocket.send_json({"error": "path and prompt required"})
+            return
+            
+        full_path = safe_path(path)
+        
+        result = await generate(provider, model, prompt_text, str(PROJECT_ROOT), str(full_path))
+        if "explanation" not in result:
+            await websocket.send_json({"error": "AI provider failed to return expected format"})
+            return
+            
+        response_data = {
+            "path": path,
+            "original_content": "", # Not strictly needed if diff/new_content are present
+            "ai_response": result["explanation"],
+            "new_content": result.get("new_content", ""),
+            "diff": result.get("diff", "")
+        }
+        
+        await websocket.send_json(response_data)
+        
+    except HTTPException as e:
+        await websocket.send_json({"error": e.detail})
+    except WebSocketDisconnect:
+        pass
+    except Exception as e:
+        await websocket.send_json({"error": str(e)})
 
 @app.post("/write")
 def write_file(req: WriteRequest, token: str = Depends(verify_token)):

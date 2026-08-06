@@ -27,10 +27,12 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
                 if not os.path.exists(agy_cmd):
                     agy_cmd = "agy" # Will fail and be caught below
 
-            # agy modifies files on disk. 
+            # agy modifies files on disk.
+            # Add target file to the prompt context so agy knows what to edit
+            full_prompt = f"Target file: {file_path}\nUser prompt: {prompt}" if file_path else prompt
             res = await asyncio.to_thread(
                 subprocess.run,
-                [agy_cmd, "-p", prompt, "--output-format", "json"],
+                [agy_cmd, "-p", full_prompt, "--output-format", "json", "--dangerously-skip-permissions"],
                 cwd=project_root,
                 capture_output=True,
                 text=True
@@ -39,10 +41,10 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
             if res.returncode != 0:
                 return {"explanation": f"agy error:\n{res.stderr or res.stdout}", "diff": ""}
                 
-            # Grab the diff of what agy did
+            # Grab the diff of what agy did (use HEAD to include staged changes)
             diff_res = await asyncio.to_thread(
                 subprocess.run,
-                ["git", "diff"],
+                ["git", "diff", "HEAD"],
                 cwd=project_root,
                 capture_output=True,
                 text=True

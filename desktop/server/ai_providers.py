@@ -14,6 +14,18 @@ async def list_all_models(include_gemini: bool) -> list:
     if include_gemini:
         models.append({"provider": "gemini", "name": "gemini-1.5-pro"})
         
+    # Ollama
+    import urllib.request
+    import json
+    try:
+        req = urllib.request.Request("http://localhost:11434/api/tags")
+        with urllib.request.urlopen(req, timeout=1) as response:
+            data = json.loads(response.read().decode())
+            for m in data.get("models", []):
+                models.append({"provider": "ollama", "name": m.get("name")})
+    except Exception:
+        pass # Ollama is not running or not installed
+        
     return models
 
 async def generate(provider: str, model: str, prompt: str, project_root: str, file_path: str = None) -> Dict[str, str]:
@@ -30,9 +42,13 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
             # agy modifies files on disk.
             # Add target file to the prompt context so agy knows what to edit
             full_prompt = f"Target file: {file_path}\nUser prompt: {prompt}" if file_path else prompt
+            
+            # WARNING: This subprocess must be fully awaited (blocking) before proceeding.
+            # If this is changed to a non-blocking call (e.g. Popen without communicate()),
+            # the git diff command below will run prematurely and return empty results.
             res = await asyncio.to_thread(
                 subprocess.run,
-                [agy_cmd, "-p", full_prompt, "--output-format", "json", "--dangerously-skip-permissions"],
+                [agy_cmd, "-p", full_prompt, "--output-format", "json", "--mode=accept-edits"],
                 cwd=project_root,
                 capture_output=True,
                 text=True

@@ -10,3 +10,9 @@ __pycache__/
 build/
 .dart_tool/
 .gradle/
+
+# Secrets
+.env
+*.env
+*.key
+*.pem

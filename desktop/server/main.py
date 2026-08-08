@@ -36,6 +36,18 @@ EXCLUDED_DIRS = {
     'env', '.mypy_cache', '.pytest_cache', '.tox', 'dist', 'egg-info',
 }
 
+def is_blocked_path(path: pathlib.Path) -> bool:
+    name = path.name.lower()
+    if name.startswith(".env"):
+        return True
+    if name.endswith(".key") or name.endswith(".pem"):
+        return True
+    if "credentials" in name or "secrets" in name:
+        return True
+    if ".git" in path.parts:
+        return True
+    return False
+
 def _build_tree(root: pathlib.Path) -> dict:
     def walk(directory: pathlib.Path) -> list:
         items = []
@@ -45,6 +57,8 @@ def _build_tree(root: pathlib.Path) -> dict:
             return items
         for entry in entries:
             if entry.name in EXCLUDED_DIRS:
+                continue
+            if is_blocked_path(entry):
                 continue
             if entry.is_dir():
                 children = walk(entry)
@@ -60,6 +74,8 @@ def safe_path(user_path: str) -> pathlib.Path:
     candidate = (PROJECT_ROOT / user_path).resolve()
     if PROJECT_ROOT not in candidate.parents and candidate != PROJECT_ROOT:
         raise HTTPException(status_code=400, detail="Path is outside project root")
+    if is_blocked_path(candidate):
+        raise HTTPException(status_code=403, detail="Access to this file is forbidden (security policy).")
     return candidate
 
 class PromptRequest(BaseModel):

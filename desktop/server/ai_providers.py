@@ -55,7 +55,19 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
             )
             
             
+            import datetime
             output = res.stderr + "\n" + res.stdout
+            
+            debug_log_path = Path(project_root) / "agy_debug.log"
+            timestamp = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            try:
+                with open(debug_log_path, "a", encoding="utf-8") as f:
+                    f.write(f"\n[{timestamp}] agy output for prompt: {prompt}\n")
+                    f.write(output)
+                    f.write("\n" + "-"*40 + "\n")
+            except Exception:
+                pass
+                
             if res.returncode != 0:
                 return {"explanation": f"agy error:\n{output}", "diff": ""}
                 

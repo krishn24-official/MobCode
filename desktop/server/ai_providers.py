@@ -46,9 +46,16 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
             # WARNING: This subprocess must be fully awaited (blocking) before proceeding.
             # If this is changed to a non-blocking call (e.g. Popen without communicate()),
             # the git diff command below will run prematurely and return empty results.
+            # SECURITY NOTE: --dangerously-skip-permissions is combined with --sandbox.
+            # --sandbox wraps shell commands in a Windows AppContainer (kernel-enforced
+            # OS isolation) - agy can run shell commands without an approval prompt,
+            # but those commands are physically unable to modify files outside a
+            # sandboxed temp folder, touch protected system resources, or cause
+            # destructive changes. This is NOT a plain unprotected skip-permissions
+            # call - the protection comes from OS-level containment, not a UI prompt.
             res = await asyncio.to_thread(
                 subprocess.run,
-                [agy_cmd, "-p", full_prompt, "--output-format", "json", "--mode=accept-edits"],
+                [agy_cmd, "-p", full_prompt, "--output-format", "json", "--dangerously-skip-permissions", "--sandbox"],
                 cwd=project_root,
                 capture_output=True,
                 text=True

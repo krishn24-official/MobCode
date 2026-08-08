@@ -8,6 +8,9 @@ load_dotenv()
 from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect, Depends, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+import logging
+
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 # Phase 6 imports
 from ai_providers import generate, list_all_models, commit_changes, revert_all_changes
@@ -130,8 +133,10 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
         return
     
     await websocket.accept()
+    logging.info(f"WebSocket connection accepted for token: {token}")
     try:
         data = await websocket.receive_json()
+        logging.info(f"Received JSON payload: {data}")
         path = data.get("path")
         prompt_text = data.get("prompt")
         provider = data.get("provider", "gemini")
@@ -143,7 +148,10 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
             
         full_path = safe_path(path)
         
+        logging.info(f"Calling generate() for provider={provider}, model={model}, path={full_path}")
         result = await generate(provider, model, prompt_text, str(PROJECT_ROOT), str(full_path))
+        logging.info(f"generate() returned successfully. Keys: {list(result.keys())}")
+        
         if "explanation" not in result:
             await websocket.send_json({"error": "AI provider failed to return expected format"})
             return
@@ -156,13 +164,17 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
             "diff": result.get("diff", "")
         }
         
+        logging.info("Sending response back to client...")
         await websocket.send_json(response_data)
+        logging.info("Response sent successfully.")
         
     except HTTPException as e:
+        logging.warning(f"HTTPException in /ws/prompt: {e.detail}")
         await websocket.send_json({"error": e.detail})
     except WebSocketDisconnect:
-        pass
+        logging.info("Client disconnected.")
     except Exception as e:
+        logging.exception("Unhandled exception in /ws/prompt flow!")
         await websocket.send_json({"error": str(e)})
 
 @app.post("/write")

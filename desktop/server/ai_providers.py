@@ -54,8 +54,16 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
                 text=True
             )
             
+            
+            output = res.stderr + "\n" + res.stdout
             if res.returncode != 0:
-                return {"explanation": f"agy error:\n{res.stderr or res.stdout}", "diff": ""}
+                return {"explanation": f"agy error:\n{output}", "diff": ""}
+                
+            if "permission that headless mode cannot prompt for" in output:
+                return {
+                    "explanation": "⚠️ agy attempted an action that requires explicit permission (such as reading a file or running a shell command), but it was blocked because it's running in the background.\n\nSince you requested shell commands to require approval, agy cannot proceed headlessly. Try providing a more specific prompt or configure your permissions.",
+                    "diff": ""
+                }
                 
             # Grab the diff of what agy did (use HEAD to include staged changes)
             diff_res = await asyncio.to_thread(

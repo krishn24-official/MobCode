@@ -16,3 +16,4 @@ build/
 *.env
 *.key
 *.pem
+firebase-service-account.json

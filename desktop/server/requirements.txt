@@ -4,6 +4,7 @@ uvicorn[standard]==0.30.6
 pydantic==2.9.2
 google-genai>=1.0.0
 python-dotenv>=1.0.0
+firebase-admin>=6.5.0
 
 # Uncomment when you wire up real AI calls in call_ai():
 # anthropic==0.39.0

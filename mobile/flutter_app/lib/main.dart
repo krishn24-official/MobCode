@@ -12,9 +12,16 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
+import 'package:firebase_core/firebase_core.dart';
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'terminal_screen.dart';
+import 'firebase_options.dart';
 
-void main() {
+void main() async {
+  WidgetsFlutterBinding.ensureInitialized();
+  await Firebase.initializeApp(
+    options: DefaultFirebaseOptions.currentPlatform,
+  );
   runApp(const MobileControllerApp());
 }
 
@@ -111,6 +118,7 @@ class _HomeScreenState extends State<HomeScreen> {
         _tree!.expanded = true; // expand root by default
       });
       await _fetchModels();
+      _setupPushNotifications();
     } catch (e) {
       setState(() => _error = 'Could not reach server: $e');
     } finally {
@@ -136,6 +144,46 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     } catch (e) {
       // ignore
+    }
+  }
+
+  Future<void> _setupPushNotifications() async {
+    final messaging = FirebaseMessaging.instance;
+    final settings = await messaging.requestPermission();
+    if (settings.authorizationStatus == AuthorizationStatus.authorized || 
+        settings.authorizationStatus == AuthorizationStatus.provisional) {
+      
+      try {
+        final token = await messaging.getToken();
+        if (token != null) {
+          await _registerDeviceToken(token);
+        }
+      } catch (e) {
+        debugPrint('Failed to get FCM token: $e');
+      }
+      
+      messaging.onTokenRefresh.listen((newToken) {
+        _registerDeviceToken(newToken);
+      });
+      
+      FirebaseMessaging.onMessageOpenedApp.listen((RemoteMessage message) {
+        debugPrint('Notification clicked! $message');
+      });
+    }
+  }
+
+  Future<void> _registerDeviceToken(String token) async {
+    try {
+      await http.post(
+        Uri.parse('$_baseUrl/register-device'),
+        headers: {
+          'Content-Type': 'application/json',
+          'X-API-Token': _tokenController.text.trim(),
+        },
+        body: jsonEncode({'token': token}),
+      );
+    } catch (e) {
+      debugPrint('Failed to register device token: $e');
     }
   }
 

@@ -1,3 +1,19 @@
+# Desktop Server Main Application Entry Point
+# ==============================================================================
+# Mobile Controller Desktop Server Application
+# Main FastAPI server entry point providing API endpoints, WebSocket connections,
+# terminal streaming, and AI provider integrations.
+# ==============================================================================
+
+
+"""
+Mobile Controller - Desktop Server Application
+Main FastAPI server entry point providing API endpoints, WebSocket connections, terminal streaming, and AI provider integrations.
+"""
+
+# Mobile Controller - Desktop Server
+# Main FastAPI server entry point providing API endpoints, WebSocket connections, and AI integrations.
+
 import os
 import pathlib
 from typing import Dict, Any, Optional
@@ -9,6 +25,9 @@ from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnec
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import logging
+import json
+import firebase_admin
+from firebase_admin import credentials
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -28,6 +47,22 @@ app.add_middleware(
 PROJECT_ROOT = pathlib.Path(os.environ.get("MC_PROJECT_ROOT", ".")).resolve()
 API_TOKEN = os.environ.get("MC_API_TOKEN", "default_secret_token_change_me")
 
+firebase_app = None
+try:
+    firebase_key_path = os.environ.get("MC_FIREBASE_KEY_PATH")
+    if firebase_key_path:
+        key_file = (PROJECT_ROOT / firebase_key_path).resolve()
+        if key_file.exists():
+            cred = credentials.Certificate(str(key_file))
+            firebase_app = firebase_admin.initialize_app(cred)
+            logging.info("Firebase Admin SDK initialized successfully.")
+        else:
+            logging.warning(f"Firebase key file not found at {key_file}. Push notifications are disabled.")
+    else:
+        logging.warning("MC_FIREBASE_KEY_PATH not set. Push notifications are disabled.")
+except Exception as e:
+    logging.error(f"Failed to initialize Firebase Admin SDK: {e}. Push notifications are disabled.")
+
 def verify_token(x_api_token: str = Header(None), token: str = Query(None)):
     req_token = x_api_token or token
     if req_token != API_TOKEN:
@@ -44,6 +79,8 @@ def is_blocked_path(path: pathlib.Path) -> bool:
     if name.startswith(".env"):
         return True
     if name.endswith(".key") or name.endswith(".pem"):
+        return True
+    if name == "firebase-service-account.json":
         return True
     if "credentials" in name or "secrets" in name:
         return True
@@ -90,6 +127,19 @@ class PromptRequest(BaseModel):
 class WriteRequest(BaseModel):
     path: str
     new_content: str
+
+class DeviceTokenRequest(BaseModel):
+    token: str
+
+@app.post("/register-device")
+def register_device(req: DeviceTokenRequest, token: str = Depends(verify_token)):
+    token_file = pathlib.Path(__file__).parent / "device_token.json"
+    try:
+        with open(token_file, "w") as f:
+            json.dump({"device_token": req.token}, f)
+        return {"status": "success"}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 # AI was here
 @app.get("/health")

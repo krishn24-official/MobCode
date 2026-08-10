@@ -1,10 +1,3 @@
-"""
-Mobile Controller - Desktop Server
-
-Main FastAPI application providing endpoints for file browsing, file editing,
-AI prompt execution, push notifications, git operations, and interactive terminal websockets.
-"""
-
 import os
 import pathlib
 from typing import Dict, Any, Optional

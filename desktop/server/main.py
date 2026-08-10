@@ -1,8 +1,3 @@
-"""
-Mobile Controller - Desktop Server
-Main FastAPI application entry point providing file access, AI prompt execution via WebSocket, terminal WS, and Firebase notification service.
-"""
-
 import os
 import pathlib
 from typing import Dict, Any, Optional

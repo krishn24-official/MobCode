@@ -1,3 +1,6 @@
+# Mobile Controller - Desktop Server
+# FastAPI entry point handling file operations, AI prompts, push notifications, and terminal WebSockets.
+
 import os
 import pathlib
 from typing import Dict, Any, Optional

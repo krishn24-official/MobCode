@@ -1,9 +1,3 @@
-# Mobile Controller - Desktop Server Application Main File
-"""
-Mobile Controller - Desktop Server Application
-Main FastAPI server entry point providing API endpoints, WebSocket connections, terminal streaming, and AI provider integrations.
-"""
-
 import os
 import pathlib
 from typing import Dict, Any, Optional

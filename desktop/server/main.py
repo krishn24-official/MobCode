@@ -1,6 +1,3 @@
-# Mobile Controller - Desktop Server Entry Point
-# Provides FastAPI REST endpoints and WebSockets for mobile remote controller operations.
-
 import os
 import pathlib
 from typing import Dict, Any, Optional

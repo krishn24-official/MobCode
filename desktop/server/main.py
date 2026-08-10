@@ -1,3 +1,11 @@
+"""
+Mobile Controller - Desktop Server Main Application Module.
+
+This FastAPI application acts as the backend server on the desktop machine,
+handling authentication, file tree & content retrieval, AI generation requests (via WebSocket),
+terminal streaming (via WebSocket), device push notification registration, and git commit/revert actions.
+"""
+
 import os
 import pathlib
 from typing import Dict, Any, Optional

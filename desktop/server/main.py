@@ -1,18 +1,8 @@
-# Desktop Server Main Application Entry Point
-# ==============================================================================
-# Mobile Controller Desktop Server Application
-# Main FastAPI server entry point providing API endpoints, WebSocket connections,
-# terminal streaming, and AI provider integrations.
-# ==============================================================================
-
-
+# Mobile Controller - Desktop Server Application Main File
 """
 Mobile Controller - Desktop Server Application
 Main FastAPI server entry point providing API endpoints, WebSocket connections, terminal streaming, and AI provider integrations.
 """
-
-# Mobile Controller - Desktop Server
-# Main FastAPI server entry point providing API endpoints, WebSocket connections, and AI integrations.
 
 import os
 import pathlib
@@ -31,8 +21,7 @@ from firebase_admin import credentials
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
-# Phase 6 imports
-from ai_providers import generate, list_all_models, commit_changes, revert_all_changes
+from ai_providers import generate, list_all_models, commit_changes, revert_file_changes
 from terminal_ws import terminal_websocket
 
 app = FastAPI(title="Mobile Controller - Desktop Server")
@@ -131,6 +120,9 @@ class WriteRequest(BaseModel):
 class DeviceTokenRequest(BaseModel):
     token: str
 
+class FileActionRequest(BaseModel):
+    path: str
+
 @app.post("/register-device")
 def register_device(req: DeviceTokenRequest, token: str = Depends(verify_token)):
     token_file = pathlib.Path(__file__).parent / "device_token.json"
@@ -141,7 +133,6 @@ def register_device(req: DeviceTokenRequest, token: str = Depends(verify_token))
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
-# AI was here
 @app.get("/health")
 def health(token: str = Depends(verify_token)):
     return {"status": "ok", "project_root": str(PROJECT_ROOT)}
@@ -169,6 +160,22 @@ def read_file(path: str = Query(...), token: str = Depends(verify_token)):
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="File is not text-readable")
     return {"path": path, "content": content}
+
+@app.get("/file-diff")
+async def get_file_diff(path: str = Query(...), token: str = Depends(verify_token)):
+    file_path = safe_path(path)
+    import subprocess
+    import asyncio
+    diff_res = await asyncio.to_thread(
+        subprocess.run,
+        ["git", "diff", "HEAD", "--", str(file_path)],
+        cwd=str(PROJECT_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace"
+    )
+    return {"path": path, "diff": diff_res.stdout}
 
 @app.get("/models")
 async def get_models(token: str = Depends(verify_token)):
@@ -208,7 +215,7 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
             
         response_data = {
             "path": path,
-            "original_content": "", # Not strictly needed if diff/new_content are present
+            "original_content": "",
             "ai_response": result["explanation"],
             "new_content": result.get("new_content", ""),
             "diff": result.get("diff", "")
@@ -234,13 +241,15 @@ def write_file(req: WriteRequest, token: str = Depends(verify_token)):
     return {"status": "success", "path": req.path}
 
 @app.post("/commit")
-async def commit_endpoint(token: str = Depends(verify_token)):
-    await commit_changes(str(PROJECT_ROOT))
+async def commit_endpoint(req: FileActionRequest, token: str = Depends(verify_token)):
+    file_path = safe_path(req.path)
+    await commit_changes(str(PROJECT_ROOT), str(file_path))
     return {"status": "success"}
 
 @app.post("/revert")
-async def revert_endpoint(token: str = Depends(verify_token)):
-    await revert_all_changes(str(PROJECT_ROOT))
+async def revert_endpoint(req: FileActionRequest, token: str = Depends(verify_token)):
+    file_path = safe_path(req.path)
+    await revert_file_changes(str(PROJECT_ROOT), str(file_path))
     return {"status": "success"}
 
 @app.websocket("/ws/terminal")

@@ -105,11 +105,16 @@ class _HomeScreenState extends State<HomeScreen> {
     setState(() {
       _loading = true;
       _error = null;
+      _selectedFile = null;
+      _fileContent = '';
+      _aiResponse = '';
+      _diffText = '';
+      _newContent = '';
     });
     try {
       final res = await http.get(
         Uri.parse('$_baseUrl/files'),
-        headers: {'X-API-Token': _tokenController.text.trim()},
+        headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
       );
       if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
       final data = jsonDecode(res.body) as Map<String, dynamic>;
@@ -130,7 +135,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final res = await http.get(
         Uri.parse('$_baseUrl/models'),
-        headers: {'X-API-Token': _tokenController.text.trim()},
+        headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
@@ -179,6 +184,7 @@ class _HomeScreenState extends State<HomeScreen> {
         headers: {
           'Content-Type': 'application/json',
           'X-API-Token': _tokenController.text.trim(),
+          'Connection': 'close',
         },
         body: jsonEncode({'token': token}),
       );
@@ -197,13 +203,30 @@ class _HomeScreenState extends State<HomeScreen> {
       _newContent = '';
     });
     try {
+      final t = DateTime.now().millisecondsSinceEpoch;
       final res = await http.get(
-        Uri.parse('$_baseUrl/file?path=$path'),
-        headers: {'X-API-Token': _tokenController.text.trim()},
+        Uri.parse('$_baseUrl/file?path=$path&t=$t'),
+        headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
       );
       if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       setState(() => _fileContent = data['content'] as String);
+
+      final diffRes = await http.get(
+        Uri.parse('$_baseUrl/file-diff?path=$path&t=$t'),
+        headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
+      );
+      if (diffRes.statusCode == 200) {
+        final diffData = jsonDecode(diffRes.body) as Map<String, dynamic>;
+        final diffStr = diffData['diff'] as String?;
+        if (diffStr != null && diffStr.trim().isNotEmpty) {
+          setState(() {
+            _provider = 'agy';
+            _diffText = diffStr;
+            _aiResponse = 'Uncommitted changes detected. Review and accept/reject below.';
+          });
+        }
+      }
     } catch (e) {
       setState(() => _error = 'Could not open file: $e');
     } finally {
@@ -257,12 +280,18 @@ class _HomeScreenState extends State<HomeScreen> {
             _error = 'WebSocket error: $e';
             _loading = false;
           });
+          if (_selectedFile != null) {
+            _openFile(_selectedFile!);
+          }
         },
         onDone: () {
           if (_loading) {
             setState(() {
               _loading = false;
             });
+          }
+          if (_selectedFile != null) {
+            _openFile(_selectedFile!);
           }
         },
       );
@@ -285,7 +314,11 @@ class _HomeScreenState extends State<HomeScreen> {
       if (_provider == 'agy') {
         final res = await http.post(
           Uri.parse('$_baseUrl/commit'),
-          headers: {'X-API-Token': _tokenController.text.trim()},
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Token': _tokenController.text.trim(),
+          },
+          body: jsonEncode({'path': _selectedFile}),
         );
         if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
       } else {
@@ -322,7 +355,11 @@ class _HomeScreenState extends State<HomeScreen> {
       try {
         final res = await http.post(
           Uri.parse('$_baseUrl/revert'),
-          headers: {'X-API-Token': _tokenController.text.trim()},
+          headers: {
+            'Content-Type': 'application/json',
+            'X-API-Token': _tokenController.text.trim(),
+          },
+          body: jsonEncode({'path': _selectedFile}),
         );
         if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
         if (_selectedFile != null) {

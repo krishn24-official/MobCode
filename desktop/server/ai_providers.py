@@ -2,6 +2,7 @@ import os
 import json
 import subprocess
 import asyncio
+import logging
 from pathlib import Path
 from typing import Dict, Any
 
@@ -119,10 +120,15 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
                                 ),
                                 token=token,
                             )
+                            logging.info(f"Attempting to send FCM notification to token: {token[:10]}...")
                             messaging.send(message)
+                            logging.info("FCM notification sent successfully.")
+                        else:
+                            logging.warning("device_token.json exists but contains no valid device_token.")
+                else:
+                    logging.warning(f"No device_token.json found at {device_token_path}. Skipping FCM.")
             except Exception as e:
-                import logging
-                logging.warning(f"Failed to send FCM notification: {e}")
+                logging.exception(f"Failed to send FCM notification: {e}")
 
             return ret_val
         except Exception as e:
@@ -134,26 +140,21 @@ async def generate(provider: str, model: str, prompt: str, project_root: str, fi
         
     return {"explanation": f"Unknown provider {provider}", "diff": ""}
 
-async def commit_changes(project_root: str, message: str = "Applied AI changes"):
+async def commit_changes(project_root: str, path: str, message: str = "Applied AI changes"):
     await asyncio.to_thread(
         subprocess.run,
-        ["git", "add", "-A"],
+        ["git", "add", "--", path],
         cwd=project_root
     )
     await asyncio.to_thread(
         subprocess.run,
-        ["git", "commit", "-m", message],
+        ["git", "commit", "-m", message, "--", path],
         cwd=project_root
     )
 
-async def revert_all_changes(project_root: str):
+async def revert_file_changes(project_root: str, path: str):
     await asyncio.to_thread(
         subprocess.run,
-        ["git", "checkout", "--", "."],
-        cwd=project_root
-    )
-    await asyncio.to_thread(
-        subprocess.run,
-        ["git", "clean", "-fd"],
+        ["git", "checkout", "--", path],
         cwd=project_root
     )

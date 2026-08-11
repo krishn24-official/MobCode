@@ -3,7 +3,7 @@ import os
 import subprocess
 from fastapi import WebSocket, WebSocketDisconnect
 
-async def terminal_websocket(websocket: WebSocket, token: str, valid_token: str):
+async def terminal_websocket(websocket: WebSocket, token: str, valid_token: str, project_root: str):
     await websocket.accept()
     if token != valid_token:
         await websocket.send_text("Invalid token\n")
@@ -16,6 +16,7 @@ async def terminal_websocket(websocket: WebSocket, token: str, valid_token: str)
     try:
         process = await asyncio.create_subprocess_exec(
             shell_cmd,
+            cwd=project_root,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT

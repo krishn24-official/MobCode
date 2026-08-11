@@ -14,7 +14,9 @@ import 'package:http/http.dart' as http;
 import 'package:web_socket_channel/web_socket_channel.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:firebase_messaging/firebase_messaging.dart';
+import 'package:webview_flutter/webview_flutter.dart';
 import 'terminal_screen.dart';
+import 'folder_browser_screen.dart';
 import 'firebase_options.dart';
 
 void main() async {
@@ -81,12 +83,13 @@ class HomeScreen extends StatefulWidget {
   State<HomeScreen> createState() => _HomeScreenState();
 }
 
-class _HomeScreenState extends State<HomeScreen> {
+class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   final _serverController = TextEditingController(text: 'http://100.x.x.x:8000');
   final _tokenController = TextEditingController();
   final _promptController = TextEditingController();
 
   FileNode? _tree;
+  String? _currentProjectRoot;
   String? _selectedFile;
   String _fileContent = '';
   String _aiResponse = '';
@@ -99,6 +102,65 @@ class _HomeScreenState extends State<HomeScreen> {
   String _model = '';
   List<dynamic> _models = [];
 
+  final _previewUrlController = TextEditingController();
+  late final WebViewController _webViewController;
+  bool _previewLoading = false;
+  String? _previewError;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _webViewController = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setNavigationDelegate(
+        NavigationDelegate(
+          onPageStarted: (String url) {
+            setState(() {
+              _previewLoading = true;
+              _previewError = null;
+            });
+          },
+          onPageFinished: (String url) {
+            setState(() {
+              _previewLoading = false;
+            });
+          },
+          onWebResourceError: (WebResourceError error) {
+            setState(() {
+              _previewLoading = false;
+              _previewError = 'Failed to load: ${error.description}';
+            });
+          },
+        ),
+      );
+  }
+
+  void _loadPreview() {
+    final url = _previewUrlController.text.trim();
+    if (url.isNotEmpty) {
+      _webViewController.loadRequest(Uri.parse(url));
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _previewUrlController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      if (_selectedFile != null) {
+        // Auto-refresh the file when returning from background
+        // (e.g. after viewing a push notification) to fetch generated changes
+        _openFile(_selectedFile!);
+      }
+    }
+  }
+
   String get _baseUrl => _serverController.text.trim();
 
   Future<void> _fetchFiles() async {
@@ -110,6 +172,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _aiResponse = '';
       _diffText = '';
       _newContent = '';
+      _currentProjectRoot = null;
     });
     try {
       final res = await http.get(
@@ -117,10 +180,24 @@ class _HomeScreenState extends State<HomeScreen> {
         headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
       );
       if (res.statusCode != 200) throw Exception('Server returned ${res.statusCode}');
+      
+      final projRes = await http.get(
+        Uri.parse('$_baseUrl/project'),
+        headers: {'X-API-Token': _tokenController.text.trim(), 'Connection': 'close'},
+      );
+      String? rootStr;
+      if (projRes.statusCode == 200) {
+        final data = jsonDecode(projRes.body);
+        rootStr = data['project_root'] as String?;
+      }
+      
       final data = jsonDecode(res.body) as Map<String, dynamic>;
       setState(() {
         _tree = FileNode.fromJson(data['tree'] as Map<String, dynamic>);
         _tree!.expanded = true; // expand root by default
+        if (rootStr != null) {
+          _currentProjectRoot = rootStr;
+        }
       });
       await _fetchModels();
       _setupPushNotifications();
@@ -378,6 +455,21 @@ class _HomeScreenState extends State<HomeScreen> {
     });
   }
 
+  void _openFolderBrowser(BuildContext context) async {
+    final result = await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (context) => FolderBrowserScreen(
+          baseUrl: _baseUrl,
+          token: _tokenController.text.trim(),
+        ),
+      ),
+    );
+    if (result == true) {
+      _fetchFiles(); // refresh if project changed
+    }
+  }
+
   // -------------------------------------------------------------------------
   // Build the expandable tree recursively
   // -------------------------------------------------------------------------
@@ -466,7 +558,7 @@ class _HomeScreenState extends State<HomeScreen> {
   @override
   Widget build(BuildContext context) {
     return DefaultTabController(
-      length: 2,
+      length: 3,
       child: Scaffold(
         appBar: AppBar(
           title: const Text('Mobile Controller'),
@@ -474,6 +566,7 @@ class _HomeScreenState extends State<HomeScreen> {
             tabs: [
               Tab(text: 'Files'),
               Tab(text: 'Terminal'),
+              Tab(text: 'Preview'),
             ],
           ),
         ),
@@ -520,6 +613,28 @@ class _HomeScreenState extends State<HomeScreen> {
 
             // File tree
             const SizedBox(height: 12),
+            if (_currentProjectRoot != null) ...[
+              Row(
+                children: [
+                  const Icon(Icons.folder, size: 20, color: Colors.indigo),
+                  const SizedBox(width: 8),
+                  Expanded(
+                    child: Text(
+                      _currentProjectRoot!,
+                      style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
+                  TextButton.icon(
+                    onPressed: () => _openFolderBrowser(context),
+                    icon: const Icon(Icons.switch_access_shortcut),
+                    label: const Text('Change'),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 8),
+            ],
             if (_tree != null) ...[
               const Text('Project Files',
                   style: TextStyle(fontWeight: FontWeight.bold, fontSize: 15)),
@@ -543,9 +658,22 @@ class _HomeScreenState extends State<HomeScreen> {
             // File content viewer
             if (_selectedFile != null) ...[
               const SizedBox(height: 8),
-              Text('📄 $_selectedFile',
-                  style: const TextStyle(
-                      fontWeight: FontWeight.w600, fontSize: 13, color: Colors.indigo)),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text('📄 $_selectedFile',
+                        style: const TextStyle(
+                            fontWeight: FontWeight.w600, fontSize: 13, color: Colors.indigo)),
+                  ),
+                  IconButton(
+                    icon: const Icon(Icons.refresh, size: 20, color: Colors.indigo),
+                    onPressed: _loading ? null : () => _openFile(_selectedFile!),
+                    tooltip: 'Refresh file',
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints(),
+                  ),
+                ],
+              ),
             ],
             const Divider(),
             SizedBox(
@@ -639,6 +767,44 @@ class _HomeScreenState extends State<HomeScreen> {
               serverUrl: _serverController.text,
               token: _tokenController.text,
               projectRoot: '.',
+            ),
+            // Preview Tab
+            Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.all(8.0),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: TextField(
+                          controller: _previewUrlController,
+                          decoration: const InputDecoration(
+                            labelText: 'Preview URL',
+                            hintText: 'http://100.x.x.x:3000',
+                            border: OutlineInputBorder(),
+                            isDense: true,
+                          ),
+                          keyboardType: TextInputType.url,
+                        ),
+                      ),
+                      const SizedBox(width: 8),
+                      IconButton(
+                        icon: const Icon(Icons.refresh),
+                        onPressed: _loadPreview,
+                      ),
+                    ],
+                  ),
+                ),
+                if (_previewLoading) const LinearProgressIndicator(),
+                if (_previewError != null)
+                  Padding(
+                    padding: const EdgeInsets.all(8.0),
+                    child: Text(_previewError!, style: const TextStyle(color: Colors.red)),
+                  ),
+                Expanded(
+                  child: WebViewWidget(controller: _webViewController),
+                ),
+              ],
             ),
           ],
         ),

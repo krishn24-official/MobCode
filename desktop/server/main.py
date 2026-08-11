@@ -30,14 +30,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-PROJECT_ROOT = pathlib.Path(os.environ.get("MC_PROJECT_ROOT", ".")).resolve()
+class AppState:
+    PROJECT_ROOT = pathlib.Path(os.environ.get("MC_PROJECT_ROOT", ".")).resolve()
+
+state = AppState()
 API_TOKEN = os.environ.get("MC_API_TOKEN", "default_secret_token_change_me")
 
 firebase_app = None
 try:
     firebase_key_path = os.environ.get("MC_FIREBASE_KEY_PATH")
     if firebase_key_path:
-        key_file = (PROJECT_ROOT / firebase_key_path).resolve()
+        key_file = (state.PROJECT_ROOT / firebase_key_path).resolve()
         if key_file.exists():
             cred = credentials.Certificate(str(key_file))
             firebase_app = firebase_admin.initialize_app(cred)
@@ -97,8 +100,8 @@ def _build_tree(root: pathlib.Path) -> dict:
     return {"name": root.name, "type": "dir", "children": walk(root)}
 
 def safe_path(user_path: str) -> pathlib.Path:
-    candidate = (PROJECT_ROOT / user_path).resolve()
-    if PROJECT_ROOT not in candidate.parents and candidate != PROJECT_ROOT:
+    candidate = (state.PROJECT_ROOT / user_path).resolve()
+    if state.PROJECT_ROOT not in candidate.parents and candidate != state.PROJECT_ROOT:
         raise HTTPException(status_code=400, detail="Path is outside project root")
     if is_blocked_path(candidate):
         raise HTTPException(status_code=403, detail="Access to this file is forbidden (security policy).")
@@ -120,6 +123,13 @@ class DeviceTokenRequest(BaseModel):
 class FileActionRequest(BaseModel):
     path: str
 
+class ProjectRequest(BaseModel):
+    path: str
+
+class CreateFolderRequest(BaseModel):
+    parent_path: str
+    folder_name: str
+
 @app.post("/register-device")
 def register_device(req: DeviceTokenRequest, token: str = Depends(verify_token)):
     token_file = pathlib.Path(__file__).parent / "device_token.json"
@@ -132,11 +142,11 @@ def register_device(req: DeviceTokenRequest, token: str = Depends(verify_token))
 
 @app.get("/health")
 def health(token: str = Depends(verify_token)):
-    return {"status": "ok", "project_root": str(PROJECT_ROOT)}
+    return {"status": "ok", "project_root": str(state.PROJECT_ROOT)}
 
 @app.get("/files")
 def list_files(token: str = Depends(verify_token)):
-    tree = _build_tree(PROJECT_ROOT)
+    tree = _build_tree(state.PROJECT_ROOT)
     flat = []
     def flatten(node):
         if node["type"] == "file":
@@ -145,7 +155,7 @@ def list_files(token: str = Depends(verify_token)):
             for child in node.get("children", []):
                 flatten(child)
     flatten(tree)
-    return {"root": str(PROJECT_ROOT), "tree": tree, "files": sorted(flat)}
+    return {"root": str(state.PROJECT_ROOT), "tree": tree, "files": sorted(flat)}
 
 @app.get("/file")
 def read_file(path: str = Query(...), token: str = Depends(verify_token)):
@@ -166,7 +176,7 @@ async def get_file_diff(path: str = Query(...), token: str = Depends(verify_toke
     diff_res = await asyncio.to_thread(
         subprocess.run,
         ["git", "diff", "HEAD", "--", str(file_path)],
-        cwd=str(PROJECT_ROOT),
+        cwd=str(state.PROJECT_ROOT),
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -203,7 +213,7 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
         full_path = safe_path(path)
         
         logging.info(f"Calling generate() for provider={provider}, model={model}, path={full_path}")
-        result = await generate(provider, model, prompt_text, str(PROJECT_ROOT), str(full_path))
+        result = await generate(provider, model, prompt_text, str(state.PROJECT_ROOT), str(full_path))
         logging.info(f"generate() returned successfully. Keys: {list(result.keys())}")
         
         if "explanation" not in result:
@@ -240,18 +250,70 @@ def write_file(req: WriteRequest, token: str = Depends(verify_token)):
 @app.post("/commit")
 async def commit_endpoint(req: FileActionRequest, token: str = Depends(verify_token)):
     file_path = safe_path(req.path)
-    await commit_changes(str(PROJECT_ROOT), str(file_path))
+    await commit_changes(str(state.PROJECT_ROOT), str(file_path))
     return {"status": "success"}
 
 @app.post("/revert")
 async def revert_endpoint(req: FileActionRequest, token: str = Depends(verify_token)):
     file_path = safe_path(req.path)
-    await revert_file_changes(str(PROJECT_ROOT), str(file_path))
+    await revert_file_changes(str(state.PROJECT_ROOT), str(file_path))
     return {"status": "success"}
+
+@app.get("/project")
+def get_project(token: str = Depends(verify_token)):
+    return {"project_root": str(state.PROJECT_ROOT)}
+
+@app.post("/project")
+def set_project(req: ProjectRequest, token: str = Depends(verify_token)):
+    new_path = pathlib.Path(req.path).resolve()
+    if not new_path.exists() or not new_path.is_dir():
+        raise HTTPException(status_code=400, detail="Invalid project path")
+    state.PROJECT_ROOT = new_path
+    return {"project_root": str(state.PROJECT_ROOT)}
+
+@app.get("/browse-folders")
+def browse_folders(path: str = Query(None), token: str = Depends(verify_token)):
+    home = pathlib.Path(os.path.expanduser("~")).resolve()
+    target_path = pathlib.Path(path).resolve() if path else home
+    
+    if home not in target_path.parents and target_path != home:
+        raise HTTPException(status_code=403, detail="Outside home directory")
+    if not target_path.exists() or not target_path.is_dir():
+        raise HTTPException(status_code=400, detail="Invalid path")
+    
+    folders = []
+    try:
+        for entry in target_path.iterdir():
+            if entry.is_dir() and entry.name not in EXCLUDED_DIRS and not is_blocked_path(entry):
+                folders.append({"name": entry.name, "path": str(entry.resolve())})
+    except PermissionError:
+        pass
+    
+    return {"current_path": str(target_path), "folders": sorted(folders, key=lambda f: f["name"].lower())}
+
+@app.post("/create-folder")
+def create_folder(req: CreateFolderRequest, token: str = Depends(verify_token)):
+    home = pathlib.Path(os.path.expanduser("~")).resolve()
+    parent_path = pathlib.Path(req.parent_path).resolve()
+    
+    if home not in parent_path.parents and parent_path != home:
+        raise HTTPException(status_code=403, detail="Outside home directory")
+    
+    if "/" in req.folder_name or "\\" in req.folder_name or ".." in req.folder_name:
+        raise HTTPException(status_code=400, detail="Invalid folder name")
+        
+    new_folder = parent_path / req.folder_name
+    try:
+        new_folder.mkdir(parents=True, exist_ok=False)
+        return {"status": "success", "path": str(new_folder.resolve())}
+    except FileExistsError:
+        raise HTTPException(status_code=400, detail="Folder already exists")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
 
 @app.websocket("/ws/terminal")
 async def terminal_ws_endpoint(websocket: WebSocket, token: str):
-    await terminal_websocket(websocket, token, API_TOKEN)
+    await terminal_websocket(websocket, token, API_TOKEN, str(state.PROJECT_ROOT))
 
 if __name__ == "__main__":
     import uvicorn

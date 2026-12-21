@@ -297,8 +297,12 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   /// kept (used when refreshing after a prompt or on app resume).
   /// With [keepError], an error already on screen is not cleared (used for
   /// the refresh after a prompt, so the prompt's error stays visible).
+  /// With [detectUncommitted] false, uncommitted git changes are not offered
+  /// for review (used right after the user accepted and saved an edit).
   Future<void> _openFile(String path,
-      {bool keepReview = false, bool keepError = false}) async {
+      {bool keepReview = false,
+      bool keepError = false,
+      bool detectUncommitted = true}) async {
     final keep = keepReview && path == _selectedFile && _review != ReviewMode.none;
     setState(() {
       _loading = true;
@@ -333,6 +337,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
           // In promptWrite the diff comes from the AI response, not git.
           if (_review == ReviewMode.promptWrite) return;
           if (hasDiff) {
+            if (_review == ReviewMode.none && !detectUncommitted) return;
             _diffText = diffStr;
             if (_review == ReviewMode.none) {
               _review = ReviewMode.uncommitted;
@@ -474,8 +479,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _loading = true;
       _error = null;
     });
+    final wasWrite = _review == ReviewMode.promptWrite;
     try {
-      if (_review != ReviewMode.promptWrite) {
+      if (!wasWrite) {
         final res = await http.post(
           Uri.parse('$_baseUrl/commit'),
           headers: {
@@ -502,7 +508,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       
       // Clear AI section and refresh file
       _promptController.clear();
-      await _openFile(_selectedFile!);
+      await _openFile(file, detectUncommitted: !wasWrite);
+      if (wasWrite) {
+        setState(() => _aiResponse = 'Saved to $file (not committed).');
+      }
     } catch (e) {
       setState(() => _error = 'Accept failed: $e');
     } finally {

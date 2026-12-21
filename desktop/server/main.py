@@ -258,12 +258,12 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
             "Prompt request path=%s provider=%s model=%s",
             data.get("path"),
             data.get("provider", "gemini"),
-            data.get("model", "gemini-1.5-pro"),
+            data.get("model") or "(default)",
         )
         path = data.get("path")
         prompt_text = data.get("prompt")
         provider = data.get("provider", "gemini")
-        model = data.get("model", "gemini-1.5-pro")
+        model = data.get("model") or ""  # empty = provider's default model
         
         if not path or not prompt_text:
             await websocket.send_json({"error": "path and prompt required"})

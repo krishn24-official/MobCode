@@ -17,3 +17,18 @@ build/
 *.key
 *.pem
 firebase-service-account.json
+agy_debug.log
+device_token.json
+api_keys.json
+
+# Logs, IDE metadata, and generated plugin files
+*.log
+hs_err_pid*
+.idea/
+*.iml
+.flutter-plugins
+.flutter-plugins-dependencies
+
+# Local scratch, not part of the app
+test-site/
+.design-refs/

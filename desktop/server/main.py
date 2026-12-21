@@ -34,7 +34,12 @@ class AppState:
     PROJECT_ROOT = pathlib.Path(os.environ.get("MC_PROJECT_ROOT", ".")).resolve()
 
 state = AppState()
-API_TOKEN = os.environ.get("MC_API_TOKEN", "default_secret_token_change_me")
+API_TOKEN = os.environ.get("MC_API_TOKEN", "").strip()
+if not API_TOKEN or API_TOKEN == "default_secret_token_change_me":
+    raise RuntimeError(
+        "Set MC_API_TOKEN in desktop/server/.env to a long random value. "
+        "The server will not start with a missing or published default token."
+    )
 
 firebase_app = None
 try:
@@ -69,7 +74,15 @@ def is_blocked_path(path: pathlib.Path) -> bool:
         return True
     if name.endswith(".key") or name.endswith(".pem"):
         return True
-    if name == "firebase-service-account.json":
+    if name in {
+        "firebase-service-account.json",
+        "google-services.json",
+        "firebase_options.dart",
+        "device_token.json",
+        "api_keys.json",
+    }:
+        return True
+    if name.endswith(".log") or name.endswith(".iml"):
         return True
     if "credentials" in name or "secrets" in name:
         return True
@@ -197,10 +210,15 @@ async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
         return
     
     await websocket.accept()
-    logging.info(f"WebSocket connection accepted for token: {token}")
+    logging.info("WebSocket prompt connection accepted")
     try:
         data = await websocket.receive_json()
-        logging.info(f"Received JSON payload: {data}")
+        logging.info(
+            "Prompt request path=%s provider=%s model=%s",
+            data.get("path"),
+            data.get("provider", "gemini"),
+            data.get("model", "gemini-1.5-pro"),
+        )
         path = data.get("path")
         prompt_text = data.get("prompt")
         provider = data.get("provider", "gemini")

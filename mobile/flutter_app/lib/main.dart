@@ -73,6 +73,19 @@ class FileNode {
   }
 }
 
+// What the Accept / Reject buttons currently act on.
+enum ReviewMode {
+  none,
+  // agy finished a prompt in this session and changed the file on disk.
+  promptAgy,
+  // A provider returned new file content that has not been written yet.
+  promptWrite,
+  // The file has uncommitted git changes we did not see being made
+  // (e.g. agy finished while the app was in the background). These may
+  // include the user's own manual edits.
+  uncommitted,
+}
+
 // ---------------------------------------------------------------------------
 // Home screen
 // ---------------------------------------------------------------------------
@@ -98,9 +111,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   bool _loading = false;
   String? _error;
 
-  String _provider = 'gemini';
-  String _model = '';
-  List<dynamic> _models = [];
+  ReviewMode _review = ReviewMode.none;
+
+  List<Map<String, dynamic>> _models = [];
+  int? _modelIndex;
+
+  String get _provider =>
+      _modelIndex == null ? 'gemini' : _models[_modelIndex!]['provider'] as String;
+  String get _model =>
+      _modelIndex == null ? '' : _models[_modelIndex!]['name'] as String;
 
   final _previewUrlController = TextEditingController();
   late final WebViewController _webViewController;
@@ -156,7 +175,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       if (_selectedFile != null) {
         // Auto-refresh the file when returning from background
         // (e.g. after viewing a push notification) to fetch generated changes
-        _openFile(_selectedFile!);
+        _openFile(_selectedFile!, keepReview: true);
       }
     }
   }
@@ -172,6 +191,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _aiResponse = '';
       _diffText = '';
       _newContent = '';
+      _review = ReviewMode.none;
       _currentProjectRoot = null;
     });
     try {
@@ -216,12 +236,15 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
       if (res.statusCode == 200) {
         final data = jsonDecode(res.body);
+        final list = (data['models'] as List).cast<Map<String, dynamic>>();
+        // Keep the previous selection if it is still offered.
+        final prevProvider = _modelIndex != null ? _provider : null;
+        final prevModel = _modelIndex != null ? _model : null;
+        final keepIndex = list.indexWhere(
+            (m) => m['provider'] == prevProvider && m['name'] == prevModel);
         setState(() {
-          _models = data['models'];
-          if (_models.isNotEmpty) {
-            _provider = _models.first['provider'];
-            _model = _models.first['name'];
-          }
+          _models = list;
+          _modelIndex = keepIndex >= 0 ? keepIndex : (list.isEmpty ? null : 0);
         });
       }
     } catch (e) {
@@ -270,14 +293,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
-  Future<void> _openFile(String path) async {
+  /// Loads [path]. With [keepReview], a pending review for the same file is
+  /// kept (used when refreshing after a prompt or on app resume).
+  /// With [keepError], an error already on screen is not cleared (used for
+  /// the refresh after a prompt, so the prompt's error stays visible).
+  Future<void> _openFile(String path,
+      {bool keepReview = false, bool keepError = false}) async {
+    final keep = keepReview && path == _selectedFile && _review != ReviewMode.none;
     setState(() {
       _loading = true;
-      _error = null;
+      if (!keepError) _error = null;
       _selectedFile = path;
-      _aiResponse = '';
-      _diffText = '';
-      _newContent = '';
+      if (!keep) {
+        _review = ReviewMode.none;
+        _aiResponse = '';
+        _diffText = '';
+        _newContent = '';
+      }
     });
     try {
       final t = DateTime.now().millisecondsSinceEpoch;
@@ -295,14 +327,28 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       );
       if (diffRes.statusCode == 200) {
         final diffData = jsonDecode(diffRes.body) as Map<String, dynamic>;
-        final diffStr = diffData['diff'] as String?;
-        if (diffStr != null && diffStr.trim().isNotEmpty) {
-          setState(() {
-            _provider = 'agy';
+        final diffStr = (diffData['diff'] as String?) ?? '';
+        final hasDiff = diffStr.trim().isNotEmpty;
+        setState(() {
+          // In promptWrite the diff comes from the AI response, not git.
+          if (_review == ReviewMode.promptWrite) return;
+          if (hasDiff) {
             _diffText = diffStr;
-            _aiResponse = 'Uncommitted changes detected. Review and accept/reject below.';
-          });
-        }
+            if (_review == ReviewMode.none) {
+              _review = ReviewMode.uncommitted;
+              _aiResponse = 'This file has uncommitted changes. They may include '
+                  'your own edits as well as changes made by agy.';
+            }
+          } else if (_review == ReviewMode.promptAgy) {
+            _review = ReviewMode.none;
+            _diffText = '';
+            _aiResponse = 'agy finished, but this file has no uncommitted changes.';
+          } else if (_review == ReviewMode.uncommitted) {
+            _review = ReviewMode.none;
+            _diffText = '';
+            _aiResponse = '';
+          }
+        });
       }
     } catch (e) {
       setState(() => _error = 'Could not open file: $e');
@@ -317,6 +363,9 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       _loading = true;
       _error = null;
     });
+
+    // Capture now: the user may change the dropdown while the prompt runs.
+    final sentProvider = _provider;
 
     try {
       final wsUrlStr = '${_baseUrl.replaceFirst('http', 'ws')}/ws/prompt?token=${_tokenController.text.trim()}';
@@ -343,10 +392,17 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             // Keep loading
           } else {
             // Done
+            final diff = (data['diff'] as String?) ?? '';
+            final newContent = (data['new_content'] as String?) ?? '';
             setState(() {
               _aiResponse = data['ai_response'] as String;
-              _diffText = (data['diff'] as String?) ?? '';
-              _newContent = (data['new_content'] as String?) ?? '';
+              _diffText = diff;
+              _newContent = newContent;
+              if (sentProvider == 'agy') {
+                _review = diff.trim().isNotEmpty ? ReviewMode.promptAgy : ReviewMode.none;
+              } else {
+                _review = newContent.isNotEmpty ? ReviewMode.promptWrite : ReviewMode.none;
+              }
               _loading = false;
             });
             channel.sink.close();
@@ -358,7 +414,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             _loading = false;
           });
           if (_selectedFile != null) {
-            _openFile(_selectedFile!);
+            _openFile(_selectedFile!, keepReview: true, keepError: true);
           }
         },
         onDone: () {
@@ -368,7 +424,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             });
           }
           if (_selectedFile != null) {
-            _openFile(_selectedFile!);
+            _openFile(_selectedFile!, keepReview: true, keepError: true);
           }
         },
       );
@@ -380,15 +436,46 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     }
   }
 
+  Future<bool> _confirm(String title, String body, String action) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(title),
+        content: Text(body),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('Cancel'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(action, style: const TextStyle(color: Colors.red)),
+          ),
+        ],
+      ),
+    );
+    return ok == true;
+  }
+
   Future<void> _acceptChanges() async {
-    if (_selectedFile == null) return;
-    if (_provider != 'agy' && _newContent.isEmpty) return;
+    final file = _selectedFile;
+    if (file == null || _review == ReviewMode.none) return;
+    if (_review == ReviewMode.promptWrite && _newContent.isEmpty) return;
+    if (_review == ReviewMode.uncommitted &&
+        !await _confirm(
+          'Commit uncommitted changes?',
+          'This commits every uncommitted change in $file, including any '
+              'edits you made yourself, with the message "Applied AI changes".',
+          'Commit',
+        )) {
+      return;
+    }
     setState(() {
       _loading = true;
       _error = null;
     });
     try {
-      if (_provider == 'agy') {
+      if (_review != ReviewMode.promptWrite) {
         final res = await http.post(
           Uri.parse('$_baseUrl/commit'),
           headers: {
@@ -424,7 +511,18 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   }
 
   Future<void> _rejectChanges() async {
-    if (_provider == 'agy') {
+    // promptWrite content was never written to disk, so there is nothing to
+    // revert; only uncommitted changes on disk need git checkout.
+    if (_review == ReviewMode.promptAgy || _review == ReviewMode.uncommitted) {
+      final ok = await _confirm(
+        'Discard changes?',
+        'This runs git checkout on $_selectedFile and permanently discards '
+            'every uncommitted change in it'
+            '${_review == ReviewMode.uncommitted ? ', including any edits you made yourself' : ''}. '
+            'This cannot be undone.',
+        'Discard',
+      );
+      if (!ok) return;
       setState(() {
         _loading = true;
         _error = null;
@@ -449,6 +547,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       }
     }
     setState(() {
+      _review = ReviewMode.none;
       _aiResponse = '';
       _diffText = '';
       _newContent = '';
@@ -689,23 +788,20 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
             // Prompt section
             const Divider(),
             if (_models.isNotEmpty) ...[
-              DropdownButton<String>(
-                value: '$_provider:$_model',
+              // Indexed by position: model names can contain ':' (e.g. Ollama's
+              // "llama3:latest"), so a joined "provider:name" key is unsafe.
+              DropdownButton<int>(
+                value: _modelIndex,
                 isExpanded: true,
-                items: _models.map((m) {
-                  return DropdownMenuItem<String>(
-                    value: '${m['provider']}:${m['name']}',
-                    child: Text('${m['provider']} - ${m['name']}'),
-                  );
-                }).toList(),
-                onChanged: (val) {
-                  if (val != null) {
-                    final parts = val.split(':');
-                    setState(() {
-                      _provider = parts[0];
-                      _model = parts[1];
-                    });
-                  }
+                items: [
+                  for (var i = 0; i < _models.length; i++)
+                    DropdownMenuItem<int>(
+                      value: i,
+                      child: Text('${_models[i]['provider']} - ${_models[i]['name']}'),
+                    ),
+                ],
+                onChanged: (i) {
+                  if (i != null) setState(() => _modelIndex = i);
                 },
               ),
               const SizedBox(height: 8),
@@ -731,14 +827,16 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 child: Text(_aiResponse),
               ),
             ],
-            if (_diffText.isNotEmpty) ...[
+            if (_review != ReviewMode.none) ...[
               const SizedBox(height: 8),
               Container(
                 padding: const EdgeInsets.all(8),
                 color: Colors.grey.shade100,
                 width: double.infinity,
                 child: Text(
-                  _diffText,
+                  _diffText.isNotEmpty
+                      ? _diffText
+                      : '(new content ready: ${_newContent.length} characters)',
                   style: const TextStyle(fontFamily: 'monospace', fontSize: 11),
                 ),
               ),

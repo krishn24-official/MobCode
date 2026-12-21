@@ -115,10 +115,13 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 Uncomment `anthropic==0.39.0` in `requirements.txt`, `pip install -r requirements.txt`
 again, and restart the server.
 
+## Secrets
+
+The server refuses to start until `MC_API_TOKEN` is set. Put it in `desktop/server/.env` (see `.env.example`). Never commit `.env`, `device_token.json`, `api_keys.json`, or `firebase-service-account.json`.
+
 ## What's intentionally missing right now
 
-- **No auth** - anyone on your tailnet can hit this server. Fine for solo use
-  during development, not fine to leave running long-term. That's Phase 5.
+- **Token is a shared secret, not user accounts** - anyone who has `MC_API_TOKEN` can use the server, including the terminal WebSocket. Do not leave it on a shared network.
 - **No file writing / diffs yet** - the prompt endpoint only reads and
   returns text. Diff generation and accept/reject is Phase 3.
 - **No WebSocket** - everything is plain HTTP request/response for now.

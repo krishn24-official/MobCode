@@ -3,12 +3,9 @@ import os
 import subprocess
 from fastapi import WebSocket, WebSocketDisconnect
 
-async def terminal_websocket(websocket: WebSocket, token: str, valid_token: str, project_root: str):
+async def terminal_websocket(websocket: WebSocket, project_root: str):
+    # The caller must check the API token before calling this.
     await websocket.accept()
-    if token != valid_token:
-        await websocket.send_text("Invalid token\n")
-        await websocket.close()
-        return
 
     # Determine shell
     shell_cmd = "cmd.exe" if os.name == 'nt' else "bash"

@@ -3,6 +3,8 @@
 
 import os
 import pathlib
+import re
+import secrets
 from typing import Dict, Any, Optional
 
 from dotenv import load_dotenv
@@ -17,6 +19,27 @@ import firebase_admin
 from firebase_admin import credentials
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+
+
+class _RedactTokenFilter(logging.Filter):
+    """Masks token=... in log lines. uvicorn logs full request URLs, and the
+    app passes the API token in WebSocket query strings."""
+
+    _pattern = re.compile(r"(token=)[^&\s\"']+", re.IGNORECASE)
+
+    def _redact(self, value):
+        return self._pattern.sub(r"\1***", value) if isinstance(value, str) else value
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.msg = self._redact(record.msg)
+        # Redact args in place: uvicorn's access formatter unpacks them.
+        if isinstance(record.args, tuple):
+            record.args = tuple(self._redact(a) for a in record.args)
+        return True
+
+
+for _name in ("uvicorn.access", "uvicorn.error"):
+    logging.getLogger(_name).addFilter(_RedactTokenFilter())
 
 from ai_providers import generate, list_all_models, commit_changes, revert_file_changes
 from terminal_ws import terminal_websocket
@@ -34,13 +57,26 @@ class AppState:
     PROJECT_ROOT = pathlib.Path(os.environ.get("MC_PROJECT_ROOT", ".")).resolve()
 
 state = AppState()
-API_TOKEN = os.environ.get("MC_API_TOKEN", "default_secret_token_change_me")
+API_TOKEN = os.environ.get("MC_API_TOKEN", "").strip()
+if not API_TOKEN or API_TOKEN == "default_secret_token_change_me":
+    raise RuntimeError(
+        "Set MC_API_TOKEN in desktop/server/.env to a long random value. "
+        "The server will not start with a missing or published default token."
+    )
+
+def token_ok(candidate: Optional[str]) -> bool:
+    """Constant-time comparison against API_TOKEN."""
+    return isinstance(candidate, str) and secrets.compare_digest(
+        candidate.encode("utf-8"), API_TOKEN.encode("utf-8")
+    )
 
 firebase_app = None
+FIREBASE_KEY_FILE: Optional[pathlib.Path] = None
 try:
     firebase_key_path = os.environ.get("MC_FIREBASE_KEY_PATH")
     if firebase_key_path:
         key_file = (state.PROJECT_ROOT / firebase_key_path).resolve()
+        FIREBASE_KEY_FILE = key_file
         if key_file.exists():
             cred = credentials.Certificate(str(key_file))
             firebase_app = firebase_admin.initialize_app(cred)
@@ -53,8 +89,7 @@ except Exception as e:
     logging.error(f"Failed to initialize Firebase Admin SDK: {e}. Push notifications are disabled.")
 
 def verify_token(x_api_token: str = Header(None), token: str = Query(None)):
-    req_token = x_api_token or token
-    if req_token != API_TOKEN:
+    if not token_ok(x_api_token or token):
         raise HTTPException(status_code=401, detail="Invalid API Token")
 
 EXCLUDED_DIRS = {
@@ -65,11 +100,30 @@ EXCLUDED_DIRS = {
 
 def is_blocked_path(path: pathlib.Path) -> bool:
     name = path.name.lower()
+    # The configured key file, whatever it is named. Compare names first so
+    # the tree walk does not resolve() every file.
+    if FIREBASE_KEY_FILE is not None and name == FIREBASE_KEY_FILE.name.lower():
+        try:
+            if path.resolve() == FIREBASE_KEY_FILE:
+                return True
+        except OSError:
+            pass
+    # Firebase's default download name: <project>-firebase-adminsdk-xxxxx.json
+    if "firebase-adminsdk" in name or "service-account" in name or "serviceaccount" in name:
+        return True
     if name.startswith(".env"):
         return True
     if name.endswith(".key") or name.endswith(".pem"):
         return True
-    if name == "firebase-service-account.json":
+    if name in {
+        "firebase-service-account.json",
+        "google-services.json",
+        "firebase_options.dart",
+        "device_token.json",
+        "api_keys.json",
+    }:
+        return True
+    if name.endswith(".log") or name.endswith(".iml"):
         return True
     if "credentials" in name or "secrets" in name:
         return True
@@ -192,19 +246,24 @@ async def get_models(token: str = Depends(verify_token)):
 
 @app.websocket("/ws/prompt")
 async def websocket_prompt(websocket: WebSocket, token: str = Query(None)):
-    if token != API_TOKEN:
+    if not token_ok(token):
         await websocket.close(code=1008, reason="Invalid API Token")
         return
     
     await websocket.accept()
-    logging.info(f"WebSocket connection accepted for token: {token}")
+    logging.info("WebSocket prompt connection accepted")
     try:
         data = await websocket.receive_json()
-        logging.info(f"Received JSON payload: {data}")
+        logging.info(
+            "Prompt request path=%s provider=%s model=%s",
+            data.get("path"),
+            data.get("provider", "gemini"),
+            data.get("model") or "(default)",
+        )
         path = data.get("path")
         prompt_text = data.get("prompt")
         provider = data.get("provider", "gemini")
-        model = data.get("model", "gemini-1.5-pro")
+        model = data.get("model") or ""  # empty = provider's default model
         
         if not path or not prompt_text:
             await websocket.send_json({"error": "path and prompt required"})
@@ -263,9 +322,37 @@ async def revert_endpoint(req: FileActionRequest, token: str = Depends(verify_to
 def get_project(token: str = Depends(verify_token)):
     return {"project_root": str(state.PROJECT_ROOT)}
 
+def _allowed_roots() -> list:
+    """Folders the phone may browse, create folders in, and pick as a project:
+    each MC_ALLOWED_ROOTS entry (separated by os.pathsep, ';' on Windows),
+    then the home folder. Never the whole disk."""
+    roots = []
+    for entry in os.environ.get("MC_ALLOWED_ROOTS", "").split(os.pathsep):
+        if entry.strip():
+            roots.append(pathlib.Path(entry.strip()).expanduser().resolve())
+    roots.append(pathlib.Path(os.path.expanduser("~")).resolve())
+    return roots
+
+ALLOWED_ROOTS = _allowed_roots()
+INITIAL_PROJECT_ROOT = state.PROJECT_ROOT
+
+def require_allowed(path: pathlib.Path) -> None:
+    if path == INITIAL_PROJECT_ROOT:
+        return  # always allow switching back to the configured project
+    for root in ALLOWED_ROOTS:
+        if path == root or root in path.parents:
+            return
+    raise HTTPException(
+        status_code=403,
+        detail="Outside allowed folders (home folder or MC_ALLOWED_ROOTS)",
+    )
+
 @app.post("/project")
 def set_project(req: ProjectRequest, token: str = Depends(verify_token)):
     new_path = pathlib.Path(req.path).resolve()
+    # Same boundary as /browse-folders, so the phone can never make e.g.
+    # C:\ or / the project and then read or write files there.
+    require_allowed(new_path)
     if not new_path.exists() or not new_path.is_dir():
         raise HTTPException(status_code=400, detail="Invalid project path")
     state.PROJECT_ROOT = new_path
@@ -273,11 +360,8 @@ def set_project(req: ProjectRequest, token: str = Depends(verify_token)):
 
 @app.get("/browse-folders")
 def browse_folders(path: str = Query(None), token: str = Depends(verify_token)):
-    home = pathlib.Path(os.path.expanduser("~")).resolve()
-    target_path = pathlib.Path(path).resolve() if path else home
-    
-    if home not in target_path.parents and target_path != home:
-        raise HTTPException(status_code=403, detail="Outside home directory")
+    target_path = pathlib.Path(path).resolve() if path else ALLOWED_ROOTS[0]
+    require_allowed(target_path)
     if not target_path.exists() or not target_path.is_dir():
         raise HTTPException(status_code=400, detail="Invalid path")
     
@@ -293,12 +377,9 @@ def browse_folders(path: str = Query(None), token: str = Depends(verify_token)):
 
 @app.post("/create-folder")
 def create_folder(req: CreateFolderRequest, token: str = Depends(verify_token)):
-    home = pathlib.Path(os.path.expanduser("~")).resolve()
     parent_path = pathlib.Path(req.parent_path).resolve()
-    
-    if home not in parent_path.parents and parent_path != home:
-        raise HTTPException(status_code=403, detail="Outside home directory")
-    
+    require_allowed(parent_path)
+
     if "/" in req.folder_name or "\\" in req.folder_name or ".." in req.folder_name:
         raise HTTPException(status_code=400, detail="Invalid folder name")
         
@@ -312,8 +393,12 @@ def create_folder(req: CreateFolderRequest, token: str = Depends(verify_token)):
         raise HTTPException(status_code=500, detail=str(e))
 
 @app.websocket("/ws/terminal")
-async def terminal_ws_endpoint(websocket: WebSocket, token: str):
-    await terminal_websocket(websocket, token, API_TOKEN, str(state.PROJECT_ROOT))
+async def terminal_ws_endpoint(websocket: WebSocket, token: str = Query(None)):
+    if not token_ok(token):
+        # Reject before accepting, so no shell is ever started.
+        await websocket.close(code=1008, reason="Invalid API Token")
+        return
+    await terminal_websocket(websocket, str(state.PROJECT_ROOT))
 
 if __name__ == "__main__":
     import uvicorn
